@@ -973,8 +973,13 @@ const seedAllHandler = async (req, res) => {
       ];
 
       for (const orderData of sampleOrders) {
-        await Order.create(orderData);
+        const created = await Order.create(orderData);
         ordersCreatedCount++;
+        // Delivered sample orders go through the same settlement as real ones, so earnings/wallet agree
+        if (created.status === 'delivered') {
+          try { await require('../services/order-settlement.service').settleDeliveredOrder(created._id); }
+          catch (e) { console.error('Seed settlement failed:', e.message); }
+        }
       }
       console.log(`📦 Seeded ${ordersCreatedCount} sample orders for Geeta ki Rasoi!`);
     }

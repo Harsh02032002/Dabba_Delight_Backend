@@ -831,8 +831,11 @@ exports.getGSTReports = async (req, res) => {
     const from = GST_REPORT_PERIODS[period](now);
     const { Invoice } = require('../models/Others');
 
-    const orders = await Order.find({ createdAt: { $gte: from, $lte: now }, status: { $ne: 'cancelled' } })
-      .select('orderNumber status sellerId createdAt total cgst sgst igst gstAmount commissionGST')
+    const query = { createdAt: { $gte: from, $lte: now }, status: { $ne: 'cancelled' } };
+    // The seller panel reuses this report, limited to that seller's own orders
+    if (req.gstSellerScope) query.sellerId = req.gstSellerScope;
+    const orders = await Order.find(query)
+      .select('orderNumber status sellerId createdAt total subtotal cgst sgst igst gstAmount commissionGST')
       .populate('sellerId', 'businessName gstNumber')
       .sort({ createdAt: -1 })
       .limit(1000)
@@ -853,6 +856,7 @@ exports.getGSTReports = async (req, res) => {
         sellerGstin: o.sellerId?.gstNumber || null,
         createdAt: o.createdAt,
         total: round2(o.total),
+        itemTotal: round2(o.subtotal),
         cgstTotal: round2((o.cgst || 0) + igstHalf),
         sgstTotal: round2((o.sgst || 0) + igstHalf),
         igstTotal: round2(o.igst),

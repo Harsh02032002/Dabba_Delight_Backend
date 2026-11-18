@@ -6,6 +6,10 @@ const oc = require('../controllers/order.controller');
 
 // Dashboard
 router.get('/dashboard', sellerAuth, sc.getDashboard);
+router.get('/gst/reports', sellerAuth, (req, res) => {
+  req.gstSellerScope = req.seller._id;
+  return require('../controllers/admin.controller').getGSTReports(req, res);
+});
 
 // Orders
 router.get('/orders', sellerAuth, oc.getSellerOrders);

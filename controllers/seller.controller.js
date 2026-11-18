@@ -25,7 +25,7 @@ exports.getDashboard = async (req, res) => {
       Order.countDocuments({ sellerId, createdAt: { $gte: today } }),
       Order.countDocuments({ sellerId, status: 'pending' }),
       Product.countDocuments({ sellerId }),
-      Order.aggregate([{ $match: { sellerId, status: 'delivered' } }, { $group: { _id: null, total: { $sum: '$total' } } }]),
+      Order.aggregate([{ $match: { sellerId, status: 'delivered' } }, { $group: { _id: null, total: { $sum: { $ifNull: ['$subtotal', '$total'] } } } }]),
       Settlement.countDocuments({ sellerId, status: 'pending' }),
     ]);
     
@@ -136,7 +136,7 @@ exports.getAISuggestions = async (req, res) => {
     // Gather seller data for context
     const [orderCount, revenue, topItems, avgRating] = await Promise.all([
       Order.countDocuments({ sellerId }),
-      Order.aggregate([{ $match: { sellerId, status: 'delivered' } }, { $group: { _id: null, total: { $sum: '$total' } } }]),
+      Order.aggregate([{ $match: { sellerId, status: 'delivered' } }, { $group: { _id: null, total: { $sum: { $ifNull: ['$subtotal', '$total'] } } } }]),
       Order.aggregate([
         { $match: { sellerId, status: 'delivered' } }, { $unwind: '$items' },
         { $group: { _id: '$items.name', count: { $sum: '$items.quantity' } } },
@@ -203,26 +203,53 @@ exports.getEarnings = async (req, res) => {
     const { period = 'week' } = req.query;
     const sellerId = req.seller._id;
     const dateFilter = getDateFilter(period);
+    // Same rule as the wallet credit: commission on food value (subtotal) at the platform rate
+    const commissionRate = await require('./wallet.controller').getCommissionRate();
+    const food = { $ifNull: ['$subtotal', '$total'] };
     const earnings = await Order.aggregate([
       { $match: { sellerId, status: 'delivered', createdAt: dateFilter } },
-      { $group: { _id: null, totalRevenue: { $sum: '$total' }, totalOrders: { $sum: 1 }, totalCommission: { $sum: { $multiply: ['$total', req.seller.commissionRate / 100] } } } },
+      { $group: { _id: null, totalRevenue: { $sum: food }, totalOrders: { $sum: 1 }, totalCommission: { $sum: { $multiply: [food, commissionRate / 100] } } } },
     ]);
     const data = earnings[0] || { totalRevenue: 0, totalOrders: 0, totalCommission: 0 };
     const dailyEarnings = await Order.aggregate([
       { $match: { sellerId, status: 'delivered', createdAt: dateFilter } },
-      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, revenue: { $sum: '$total' }, orders: { $sum: 1 } } },
+      { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } }, revenue: { $sum: food }, orders: { $sum: 1 } } },
       { $sort: { _id: 1 } },
     ]);
-    res.json({ success: true, ...data, netEarnings: data.totalRevenue - data.totalCommission, commissionRate: req.seller.commissionRate, dailyEarnings });
+    res.json({ success: true, ...data, netEarnings: data.totalRevenue - data.totalCommission, commissionRate, dailyEarnings });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
 
 // ─── Settlements ────────────────────────────────
 exports.getSettlements = async (req, res) => {
   try {
-    const filter = { sellerId: req.seller._id };
-    if (req.query.status) filter.status = req.query.status;
-    const settlements = await Settlement.find(filter).sort({ createdAt: -1 });
+    // Read-only ledger of what each delivered order earned the seller, built from the wallet ledger
+    // (the same source payouts are paid from). An order counts as "settled" once payouts already
+    // paid out cover it, oldest first; everything else is "pending" (awaiting payout).
+    const SellerWallet = require('../models/SellerWallet');
+    const AdminWalletTransaction = require('../models/AdminWalletTransaction');
+    const [wallet, txns] = await Promise.all([
+      SellerWallet.findOne({ seller_id: req.seller._id }).lean(),
+      AdminWalletTransaction.find({ seller_id: req.seller._id, type: 'order_payment' }).sort({ createdAt: 1 }).lean(),
+    ]);
+    let paidLeft = Number(wallet?.paid_out) || 0;
+    let settlements = txns.map((t) => {
+      const net = Number(t.seller_amount) || 0;
+      const settled = paidLeft >= net && net > 0;
+      if (settled) paidLeft -= net;
+      return {
+        _id: t._id,
+        orderId: t.metadata?.order_number || String(t.order_id || '').slice(-6),
+        createdAt: t.createdAt,
+        orderAmount: Math.round(((Number(t.seller_amount) || 0) + (Number(t.admin_commission) || 0)) * 100) / 100,
+        commission: Number(t.admin_commission) || 0,
+        gst: 0,
+        netAmount: net,
+        status: settled ? 'settled' : 'pending',
+        settlementDate: settled ? t.updatedAt : undefined,
+      };
+    }).reverse();
+    if (req.query.status) settlements = settlements.filter((s) => s.status === req.query.status);
     res.json({ success: true, settlements });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
@@ -626,7 +653,9 @@ exports.markNotificationRead = async (req, res) => {
 exports.getWalletTransactions = async (req, res) => {
   try {
     const transactions = await WalletTransaction.find({ sellerId: req.seller._id }).sort({ createdAt: -1 }).limit(50);
-    res.json({ success: true, transactions, balance: req.seller.wallet || 0 });
+    // Balance = what is earned and not yet paid out (same figure the payout request and My Wallet page use)
+    const sw = await require('../models/SellerWallet').findOne({ seller_id: req.seller._id }).lean();
+    res.json({ success: true, transactions, balance: sw ? Number(sw.pending_payout) || 0 : (req.seller.wallet || 0) });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };
 

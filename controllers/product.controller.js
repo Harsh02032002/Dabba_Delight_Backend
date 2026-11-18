@@ -420,9 +420,11 @@ exports.publishProduct = async (req, res) => {
 // GET /api/products/metrics
 exports.getInvestorMetrics = async (req, res) => {
   try {
-    const totalProducts = await Product.countDocuments({ sellerId: req.seller._id });
-    const activeProducts = await Product.countDocuments({ sellerId: req.seller._id, isAvailable: true });
-    const outOfStock = await Product.countDocuments({ sellerId: req.seller._id, stock: 0 });
+    // Admins (no req.seller) see platform-wide numbers; sellers see their own
+    const scope = req.seller ? { sellerId: req.seller._id } : {};
+    const totalProducts = await Product.countDocuments(scope);
+    const activeProducts = await Product.countDocuments({ ...scope, isAvailable: true });
+    const outOfStock = await Product.countDocuments({ ...scope, stock: 0 });
     res.json({ success: true, totalProducts, activeProducts, outOfStock, inStockRate: totalProducts ? Math.round((activeProducts / totalProducts) * 100) : 0 });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -432,7 +434,7 @@ exports.getInvestorMetrics = async (req, res) => {
 // GET /api/products/health-score
 exports.menuHealthScore = async (req, res) => {
   try {
-    const products = await Product.find({ sellerId: req.seller._id });
+    const products = await Product.find(req.seller ? { sellerId: req.seller._id } : {});
     const total = products.length;
     if (!total) return res.json({ success: true, score: 0, suggestions: ['Add your first product!'] });
     

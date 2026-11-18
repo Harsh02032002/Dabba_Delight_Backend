@@ -39,6 +39,7 @@ async function settleDeliveredOrder(orderId) {
         userId: order.userId,
         sellerId: order.sellerId,
         totalAmount: order.total,
+        sellerBaseAmount: Number.isFinite(Number(order.subtotal)) ? Number(order.subtotal) : order.total,
         paymentMethod: order.paymentMethod,
         orderNumber: order.orderNumber,
         itemsCount: order.items?.length || 0,

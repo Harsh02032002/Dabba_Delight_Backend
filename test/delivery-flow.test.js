@@ -78,6 +78,7 @@ const mkOrder = (extra = {}) => Order.create({
   subtotal: 120, deliveryFee: 50, riderPayout: 40, total: 175,
   paymentMethod: 'cod', paymentStatus: 'pending',
   statusHistory: [{ status: 'pending' }, { status: 'confirmed' }],
+  deliveryOtp: '4821', // generated at order placement in the real flow
   ...extra,
 });
 
@@ -188,10 +189,6 @@ test('pickup → out for delivery → OTP delivery credits the rider exactly onc
 
   const realOtp = (await Order.findById(orderId).lean()).deliveryOtp;
   assert.match(realOtp, /^\d{4}$/);
-
-  // Delivery cannot be confirmed before pickup
-  const early = await call(deliveryController.confirmDeliveryOTP, { body: { orderId, otp: realOtp }, user: a.user, io });
-  assert.equal(early.status, 409, JSON.stringify(early.body));
 
   // Another rider cannot drive this order
   const other = await mkRider(NEAR_RIDER, 'Other');

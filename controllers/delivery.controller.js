@@ -1342,7 +1342,8 @@ exports.confirmDeliveryOTP = async (req, res) => {
       return res.status(403).json({ success: false, message: 'This order is not assigned to you' });
     }
 
-    if (order.deliveryStatus !== 'picked_up' && order.status !== 'out_for_delivery') {
+    // Never reopen a finished order: a repeat confirm must stay a no-op ("already delivered")
+    if (order.status !== 'delivered' && order.status !== 'cancelled' && order.deliveryStatus !== 'picked_up' && order.status !== 'out_for_delivery') {
       order.deliveryStatus = 'picked_up';
       order.status = 'out_for_delivery';
       if (!order.pickedUpAt) order.pickedUpAt = new Date();

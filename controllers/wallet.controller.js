@@ -65,12 +65,14 @@ exports.processOrderPayment = async (orderData) => {
     // Get commission rate from GST settings (dynamic)
     const commissionRatePercent = await exports.getCommissionRate();
     const commissionRate = commissionRatePercent / 100;
-    const adminCommission = Math.round(totalAmount * commissionRate * 100) / 100;
-    const sellerAmount = totalAmount - adminCommission;
-    
+    // Commission applies to what the seller sold (food value). Delivery fee / taxes are not seller revenue.
+    const sellerBase = Number.isFinite(Number(orderData.sellerBaseAmount)) ? Number(orderData.sellerBaseAmount) : totalAmount;
+    const adminCommission = Math.round(sellerBase * commissionRate * 100) / 100;
+    const sellerAmount = Math.round((sellerBase - adminCommission) * 100) / 100;
+
     // Update admin wallet commission percentage
     adminWallet.commission_percentage = commissionRatePercent;
-    
+
     // Get or create seller wallet
     let sellerWallet = await SellerWallet.findOne({ seller_id: sellerId }).session(session);
     if (!sellerWallet) {
@@ -82,7 +84,7 @@ exports.processOrderPayment = async (orderData) => {
         bank_account_holder: seller?.bankDetails?.accountHolderName
       });
     }
-    
+
     // Update admin wallet
     adminWallet.total_balance += totalAmount;
     adminWallet.total_earnings += totalAmount;
