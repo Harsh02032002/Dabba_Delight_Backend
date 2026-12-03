@@ -10,6 +10,11 @@ const { validateRegistration } = require('../utils/registration');
 
 const generateToken = (id) => jwt.sign({ id }, getJwtSecret(), { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
 
+// One email = one account. Every seller is also a customer, so a seller account may sign in to
+// the customer app / portal. No other role can stand in for another.
+const canSignInAs = (user, requested) =>
+  !requested || user.role === requested || (requested === 'user' && user.role === 'seller');
+
 // POST /api/auth/register
 exports.register = async (req, res) => {
   try {
@@ -56,7 +61,11 @@ exports.register = async (req, res) => {
         });
       }
 
-      return res.status(409).json({ success: false, message: 'Email already registered' });
+      const canSignIn = canSignInAs(existing, role);
+      return res.status(409).json({
+        success: false,
+        message: canSignIn ? 'Email already registered. Please sign in with your existing password.' : 'Email already registered',
+      });
     }
 
     const user = new User({ name, email, password, phone, role, businessName });
@@ -176,6 +185,9 @@ async function findUserByIdentifierAndRole(rawId, role, selectPassword = false) 
       }
     }
     if (matched) return matched;
+    // No customer account behind this identifier: use the seller one, never a rider/admin that shares the phone
+    const fallback = matchingUsers.find(u => canSignInAs(u, role));
+    if (fallback) return fallback;
   }
   return matchingUsers.length > 0 ? matchingUsers[0] : null;
 }
@@ -196,7 +208,7 @@ exports.sendLoginOtp = async (req, res) => {
     if (user.isBlocked) {
       return res.status(403).json({ success: false, message: 'Account is blocked' });
     }
-    if (role && user.role !== role) {
+    if (!canSignInAs(user, role)) {
       return res.status(403).json({
         success: false,
         message: `This account is registered as "${user.role}", not "${role}". Please use the correct portal.`,
@@ -259,7 +271,7 @@ exports.verifyLoginOtp = async (req, res) => {
     if (user.isBlocked) {
       return res.status(403).json({ success: false, message: 'Account is blocked' });
     }
-    if (role && user.role !== role) {
+    if (!canSignInAs(user, role)) {
       return res.status(403).json({
         success: false,
         message: `This account is registered as "${user.role}", not "${role}".`,
@@ -341,7 +353,7 @@ exports.login = async (req, res) => {
     if (!user) return res.status(401).json({ success: false, message: 'Invalid credentials' });
     if (user.isBlocked) return res.status(403).json({ success: false, message: 'Account blocked' });
 
-    if (role && user.role !== role) {
+    if (!canSignInAs(user, role)) {
       return res.status(403).json({
         success: false,
         message: `This account is not registered as ${role}`,

@@ -372,6 +372,57 @@ test('step 4: customer registers, verifies and signs in with a separate role', a
   assert.equal(asSeller.status, 403);
 });
 
+test('one account: a seller can sign in as a customer, never the other way round', async () => {
+  const email = 'seller1@e2e.test';
+  const asUser = { identifier: email, password: PASSWORD, role: 'user' };
+
+  // Password login and the OTP login the customer app uses
+  const login = await api('POST', '/auth/login', { body: asUser });
+  assert.equal(login.status, 200, JSON.stringify(login.body));
+  assert.equal(login.body.user._id, state.seller.userId);
+  const send = await api('POST', '/auth/send-login-otp', { body: asUser });
+  assert.equal(send.status, 200, JSON.stringify(send.body));
+  const { loginOtp } = await User.findById(state.seller.userId).lean();
+  const verify = await api('POST', '/auth/verify-login-otp', { body: { identifier: email, otp: loginOtp, role: 'user' } });
+  assert.equal(verify.status, 200, JSON.stringify(verify.body));
+  assert.equal((await api('GET', '/user/cart', { token: verify.body.token })).status, 200);
+
+  // Signing in as a customer does not remove the seller role
+  assert.equal((await User.findById(state.seller.userId).lean()).role, 'seller');
+  assert.equal((await api('POST', '/auth/login', { body: { ...asUser, role: 'seller' } })).status, 200);
+
+  // Registering again in the customer app points to sign in
+  const again = await api('POST', '/auth/register', { body: { name: 'Chef', email, password: PASSWORD } });
+  assert.equal(again.status, 409);
+  assert.match(again.body.message, /sign in/i);
+
+  // Wrong password still fails; customers and admins gain nothing
+  assert.equal((await api('POST', '/auth/login', { body: { ...asUser, password: 'Wrong-pass-1' } })).status, 401);
+  assert.equal((await api('POST', '/auth/login', { body: { identifier: 'aarav@e2e.test', password: PASSWORD, role: 'seller' } })).status, 403);
+  assert.equal((await api('POST', '/auth/login', { body: { identifier: 'admin@e2e.test', password: PASSWORD, role: 'user' } })).status, 403);
+});
+
+test('a customer who adds a seller profile keeps customer sign in', async () => {
+  const email = 'both-roles@e2e.test';
+  await registerVerifyLogin({ name: 'Both Roles', email, phone: '9876500088' });
+  const upgrade = await api('POST', '/auth/register', {
+    body: { role: 'seller', name: 'Both Roles', email, password: PASSWORD, phone: '9876500088', businessName: 'Both Kitchen' },
+  });
+  assert.equal(upgrade.status, 200, JSON.stringify(upgrade.body));
+  const login = await api('POST', '/auth/login', { body: { email, password: PASSWORD, role: 'user' } });
+  assert.equal(login.status, 200, JSON.stringify(login.body));
+});
+
+test('phone sign in to the customer app skips a rider that shares the number', async () => {
+  const phone = '9876500099';
+  // The rider is stored first, so a plain first-match lookup would pick it
+  await User.collection.insertOne({ name: 'Shared Rider', email: 'shared-rider@e2e.test', phone, role: 'delivery' });
+  const seller = await registerVerifyLogin({ role: 'seller', name: 'Shared Chef', email: 'shared-chef@e2e.test', phone, businessName: 'Shared Kitchen' });
+  const byPhone = await api('POST', '/auth/login', { body: { identifier: phone, password: PASSWORD, role: 'user' } });
+  assert.equal(byPhone.status, 200, JSON.stringify(byPhone.body));
+  assert.equal(byPhone.body.user._id, seller.userId);
+});
+
 test('cart is stored per account, so website and app see the same cart', async () => {
   assert.equal((await api('GET', '/user/cart')).status, 401);
   const empty = await api('GET', '/user/cart', { token: state.customer.token });
