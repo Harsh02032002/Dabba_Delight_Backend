@@ -542,7 +542,7 @@ exports.updateProfile = async (req, res) => {
 
     const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true });
     res.json({ success: true, user: {
-      _id: user._id, name: user.name, email: user.email, role: role,
+      _id: user._id, name: user.name, email: user.email, role: user.role,
       phone: user.phone, avatar: user.avatar, banner: user.banner,
       bio: user.bio || '', address: user.address || '',
       wallet: user.wallet, referralCode: user.referralCode, isVerified: user.isVerified,
