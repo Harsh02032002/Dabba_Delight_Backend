@@ -13,29 +13,45 @@ function normalizePhone(phone) {
 }
 
 /**
- * Build a MongoDB $or query that matches a user by email OR phone (in any format: 10-digit, +91, 91, 0-prefixed).
+ * Build a MongoDB $or query that matches a phone field in any format
+ * (10-digit, +91, 91, 0-prefixed, or with spaces/hyphens).
  */
-function buildIdentifierQuery(rawInput) {
+function buildPhoneQuery(rawInput) {
   const clean = String(rawInput || '').trim();
-  const lower = clean.toLowerCase();
   const digits = clean.replace(/\D/g, '');
   const digits10 = digits.length >= 10 ? digits.slice(-10) : '';
 
-  const orConditions = [
-    { email: lower },
-    { phone: clean },
-  ];
+  const orConditions = [];
+  if (clean) orConditions.push({ phone: clean });
 
   if (digits10.length === 10) {
+    const flexibleDigitsRegex = `${digits10.split('').join('[\\s-]*')}$`;
     orConditions.push(
       { phone: digits10 },
       { phone: `+91${digits10}` },
       { phone: `+91 ${digits10}` },
       { phone: `91${digits10}` },
       { phone: `0${digits10}` },
-      { phone: { $regex: `${digits10}$` } }
+      { phone: { $regex: `${digits10}$` } },
+      { phone: { $regex: flexibleDigitsRegex } }
     );
   }
+
+  return orConditions.length > 0 ? { $or: orConditions } : null;
+}
+
+/**
+ * Build a MongoDB $or query that matches a user by email OR phone (in any format: 10-digit, +91, 91, 0-prefixed, spaces/hyphens).
+ */
+function buildIdentifierQuery(rawInput) {
+  const clean = String(rawInput || '').trim();
+  const lower = clean.toLowerCase();
+  const phoneQuery = buildPhoneQuery(clean);
+
+  const orConditions = [
+    { email: lower },
+    ...(phoneQuery ? phoneQuery.$or : []),
+  ];
 
   return { $or: orConditions };
 }
@@ -126,6 +142,7 @@ async function sendDualOTP({ user, otp, purpose = 'Login Verification' }) {
 
 module.exports = {
   normalizePhone,
+  buildPhoneQuery,
   buildIdentifierQuery,
   maskEmail,
   maskPhone,
