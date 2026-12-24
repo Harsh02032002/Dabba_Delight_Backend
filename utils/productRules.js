@@ -67,6 +67,15 @@ const validateProductInput = (data = {}, { partial = false } = {}) => {
     if (sp > 100000) return { ok: false, field: 'sellingPrice', message: 'Selling price is too high' };
   }
 
+  // An offer / discount price must always be strictly lower than the regular selling price
+  if (value.discountPrice != null && value.sellingPrice != null && Number(value.discountPrice) >= Number(value.sellingPrice)) {
+    return {
+      ok: false,
+      field: 'discountPrice',
+      message: 'Discount / Offer price must be less than Selling price',
+    };
+  }
+
   if ('stock' in data) {
     const st = toNumberOrNull(data.stock);
     if (Number.isNaN(st) || (st !== null && (st < -1 || !Number.isInteger(st)))) {
