@@ -116,10 +116,10 @@ const matchKnownCity = (text) => {
   return best;
 };
 
-/** Which known city does this seller declare? (city field first, then full address) */
+/** Which known city does this seller declare? (city field first, then fullAddress / street) */
 const getSellerCityKey = (seller) =>
   matchKnownCity(seller?.address?.city) ||
-  (!seller?.address?.city ? matchKnownCity(seller?.address?.fullAddress) : null);
+  (!seller?.address?.city ? (matchKnownCity(seller?.address?.fullAddress) || matchKnownCity(seller?.address?.street)) : null);
 
 /**
  * Effective [lng, lat] for a seller, or null if unknown.
@@ -150,7 +150,9 @@ const locationNameParts = (name) =>
 
 const buildTypeQuery = (type) => {
   if (!type || type === 'all') return null;
-  return (type === 'home_chef' || type === 'home-chef') ? { $in: ['home_chef', 'home-chef'] } : type;
+  if (type === 'home_chef' || type === 'home-chef') return { $in: ['home_chef', 'home-chef'] };
+  if (type === 'restaurant') return { $in: ['restaurant', 'cloud_kitchen'] };
+  return type;
 };
 
 /**

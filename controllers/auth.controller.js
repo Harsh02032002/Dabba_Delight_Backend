@@ -7,6 +7,24 @@ const { tooManyCodeAttempts, recordWrongCode, wrongCodeMessage, TOO_MANY_ATTEMPT
 const { buildIdentifierQuery, sendDualOTP } = require('../utils/sms.service');
 const { getJwtSecret } = require('../utils/jwt');
 const { validateRegistration } = require('../utils/registration');
+const { KNOWN_CITY_COORDS, matchKnownCity, isValidCoords } = require('../utils/sellerGeo');
+
+const buildSellerAddress = (rawAddress) => {
+  const addr = typeof rawAddress === 'string'
+    ? { street: rawAddress.trim(), fullAddress: rawAddress.trim() }
+    : { ...(rawAddress || {}) };
+  const textForCity = [addr.city, addr.fullAddress, addr.street].filter(Boolean).join(', ');
+  const cityKey = matchKnownCity(textForCity);
+  if (cityKey) {
+    if (!addr.city) {
+      addr.city = cityKey.replace(/\b\w/g, (ch) => ch.toUpperCase());
+    }
+    if (!isValidCoords(addr.location?.coordinates)) {
+      addr.location = { type: 'Point', coordinates: KNOWN_CITY_COORDS[cityKey] };
+    }
+  }
+  return addr;
+};
 
 const generateToken = (id) => jwt.sign({ id }, getJwtSecret(), { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
 
@@ -49,7 +67,7 @@ exports.register = async (req, res) => {
           phone: phone || existing.phone || '',
           email: existing.email,
           type,
-          address: typeof address === 'string' ? { street: address } : address || {},
+          address: buildSellerAddress(address),
         });
 
         const token = generateToken(existing._id);
@@ -91,7 +109,7 @@ exports.register = async (req, res) => {
           phone,
           email,
           type,
-          address: typeof address === 'string' ? { street: address } : address || {},
+          address: buildSellerAddress(address),
         });
       } catch (sellerErr) {
         // Don't leave a seller login without a seller profile behind
