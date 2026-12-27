@@ -827,7 +827,8 @@ test('subscription orders: priced by the server, only for the plan\'s kitchen, c
   // The quote shows what will be used; the order charges exactly that, delivery fee and GST included
   const quote = (await api('POST', '/user/orders/quote', { token, body: cart() })).body.quote;
   assert.ok(quote.grandTotal > 99 + quote.deliveryFee);
-  assert.deepEqual(quote.subscription, { id: String(sub._id), balance: 3000, amountUsed: quote.grandTotal, daysUsed: Math.ceil(quote.grandTotal / 100), payable: 0 });
+  assert.ok(quote.grandTotal > sub.per_day_value, 'worth more than one plan day, but still uses one');
+  assert.deepEqual(quote.subscription, { id: String(sub._id), balance: 3000, amountUsed: quote.grandTotal, daysUsed: 1, payable: 0 });
   const full = await direct(cart());
   assert.equal(full.status, 201, JSON.stringify(full.body));
   const fullOrder = await Order.findById(full.body.order._id).lean();
@@ -838,7 +839,7 @@ test('subscription orders: priced by the server, only for the plan\'s kitchen, c
   assert.match(fullOrder.deliveryOtp, /^\d{4}$/);
   const used = await Subscription.findById(sub._id).lean();
   assert.equal(used.remaining_amount, Math.round((3000 - quote.grandTotal) * 100) / 100);
-  assert.equal(used.remaining_days, 30 - quote.subscription.daysUsed);
+  assert.equal(used.remaining_days, 29);
 
   // Cancelling gives back the credit, not wallet money
   const walletBefore = (await User.findById(userId).lean()).wallet;
