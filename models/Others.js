@@ -102,8 +102,9 @@ const addressSchema = new mongoose.Schema(
     pincode: { type: String, required: true },
     country: { type: String, default: "India" },
     location: {
-      type: { type: String, default: "Point" },
-      coordinates: [Number],
+      // No defaults: a location without coordinates cannot be stored in the 2dsphere index
+      type: { type: String, enum: ["Point"] },
+      coordinates: { type: [Number], default: undefined },
     },
     isDefault: { type: Boolean, default: false },
     phone: String,

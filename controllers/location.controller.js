@@ -1,7 +1,13 @@
 const { Address } = require('../models/Others');
 const { toPublicSeller } = require('../utils/publicSeller');
 const Seller = require('../models/Seller');
-const { findNearbySellers, clampRadiusKm } = require('../utils/sellerGeo');
+const { findNearbySellers, clampRadiusKm, isValidCoords } = require('../utils/sellerGeo');
+
+/** GeoJSON point, or undefined when the address has no map position */
+const toPoint = (lat, lng) => {
+  const point = [Number(lng), Number(lat)];
+  return lat != null && lng != null && isValidCoords(point) ? { type: 'Point', coordinates: point } : undefined;
+};
 
 // POST /api/user/address
 exports.addAddress = async (req, res) => {
@@ -10,7 +16,7 @@ exports.addAddress = async (req, res) => {
     if (isDefault) await Address.updateMany({ userId: req.user._id }, { isDefault: false });
     const address = await Address.create({
       userId: req.user._id, label, fullAddress, street, landmark, city, state, pincode,
-      location: lat && lng ? { type: 'Point', coordinates: [lng, lat] } : undefined,
+      location: toPoint(lat, lng),
       phone, contactName, isDefault: isDefault || false,
     });
     res.status(201).json({ success: true, address });
@@ -32,11 +38,18 @@ exports.getAddresses = async (req, res) => {
 // PUT /api/user/address/:id
 exports.updateAddress = async (req, res) => {
   try {
-    const { isDefault, ...rest } = req.body;
+    const { isDefault, lat, lng } = req.body;
+    // Only address fields may change, never the owner
+    const changes = { isDefault: isDefault || false };
+    for (const field of ['label', 'fullAddress', 'street', 'landmark', 'city', 'state', 'pincode', 'phone', 'contactName']) {
+      if (req.body[field] !== undefined) changes[field] = req.body[field];
+    }
+    const location = toPoint(lat, lng);
+    if (location) changes.location = location;
     if (isDefault) await Address.updateMany({ userId: req.user._id }, { isDefault: false });
     const address = await Address.findOneAndUpdate(
       { _id: req.params.id, userId: req.user._id },
-      { ...rest, isDefault: isDefault || false }, { new: true }
+      changes, { new: true }
     );
     if (!address) return res.status(404).json({ message: 'Address not found' });
     res.json({ success: true, address });
