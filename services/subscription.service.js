@@ -227,8 +227,7 @@ async function applySubscriptionToOrder(userId, orderGrandTotal, orderContext = 
   const amountUsed = Math.min(orderGrandTotal, maxUsable);
   const perDay =
     Number(sub.per_day_value) || (sub.total_days > 0 ? sub.total_amount / sub.total_days : 0);
-  let daysUsed = perDay > 0 ? Math.ceil(amountUsed / perDay) : 0;
-  daysUsed = Math.min(daysUsed, sub.remaining_days);
+  const daysUsed = amountUsed > 0 ? 1 : 0;
 
   let remainingAmount = sub.remaining_amount - amountUsed;
   let remainingDays = sub.remaining_days - daysUsed;
@@ -282,8 +281,8 @@ function calculateSubscriptionCredit(sub, orderTotal) {
   const total = round2(orderTotal);
   const balance = sub && sub.remaining_days > 0 ? round2(sub.remaining_amount) : 0;
   const amountUsed = Math.min(balance, total);
-  const perDay = sub ? Number(sub.per_day_value) || (sub.total_days > 0 ? sub.total_amount / sub.total_days : 0) : 0;
-  const daysUsed = amountUsed > 0 && perDay > 0 ? Math.min(Math.ceil(amountUsed / perDay), sub.remaining_days) : 0;
+  // One day per order whatever its value, so the days don't run out while money is left
+  const daysUsed = amountUsed > 0 ? 1 : 0;
   return { balance, amountUsed, daysUsed, payableRemainder: round2(total - amountUsed) };
 }
 
