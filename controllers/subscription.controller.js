@@ -932,150 +932,21 @@ exports.getMySubscriptionItems = async (req, res) => {
   }
 };
 
-// Place order directly from subscription items
-exports.placeOrderFromSubscription = async (req, res) => {
-  const session = await mongoose.startSession({ defaultTransactionOptions: { readPreference: 'primary' } });
-  try {
-    session.startTransaction();
-    
-    const { items, deliveryAddress } = req.body;
-    
-    // Get user's active subscription
-    const subscription = await Subscription.findOne({
-      user_id: req.user._id,
-      subscription_for: { $nin: ['seller', 'restaurant'] },
-      status: 'active'
-    }).session(session).populate('seller_id');
-    
-    if (!subscription) {
-      await session.abortTransaction();
-      return res.status(400).json({ success: false, message: 'No active subscription found' });
-    }
-    
-    // Calculate order total
-    const orderTotal = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-    
-    // Check if subscription has enough balance
-    if (subscription.remaining_amount < orderTotal) {
-      await session.abortTransaction();
-      return res.status(400).json({ 
-        success: false, 
-        message: `Insufficient subscription balance. Available: ₹${subscription.remaining_amount}, Required: ₹${orderTotal}` 
-      });
-    }
-    
-    // Calculate days to deduct
-    const perDayValue = subscription.per_day_value || (subscription.total_amount / subscription.total_days);
-    const daysToDeduct = Math.ceil(orderTotal / perDayValue);
-    
-    // Sanitize delivery address location
-    let sanitizedAddress = deliveryAddress ? { ...deliveryAddress } : {};
-    if (sanitizedAddress.location) {
-      const loc = sanitizedAddress.location;
-      const coords = loc.coordinates;
-      if (
-        Array.isArray(coords) &&
-        coords.length === 2 &&
-        coords[0] !== null &&
-        coords[0] !== undefined &&
-        coords[1] !== null &&
-        coords[1] !== undefined &&
-        !isNaN(Number(coords[0])) &&
-        !isNaN(Number(coords[1]))
-      ) {
-        sanitizedAddress.location = {
-          type: 'Point',
-          coordinates: [Number(coords[0]), Number(coords[1])],
-        };
-      } else {
-        delete sanitizedAddress.location;
-      }
-    }
-
-    // Create order
-    const order = new Order({
-      userId: req.user._id,
-      sellerId: subscription.seller_id._id,
-      items: items.map(item => ({
-        menuItemId: item.menuItemId,
-        name: item.name,
-        sellingPrice: item.price,
-        quantity: item.quantity,
-        image: item.image
-      })),
-      deliveryAddress: sanitizedAddress,
-      paymentMethod: 'subscription',
-      totalAmount: orderTotal,
-      subtotal: orderTotal,
-      gstAmount: 0,
-      deliveryFee: 0,
-      platformFee: 0,
-      discount: 0,
-      subscriptionCredit: orderTotal,
-      orderStatus: 'pending',
-      paymentStatus: 'paid'
-    });
-    
-    await order.save({ session });
-    
-    // Update subscription
-    subscription.remaining_amount -= orderTotal;
-    subscription.remaining_days -= daysToDeduct;
-    
-    if (subscription.remaining_amount <= 0 || subscription.remaining_days <= 0) {
-      subscription.status = 'expired';
-    }
-    
-    await subscription.save({ session });
-    
-    // Record subscription usage
-    await SubscriptionUsage.create([{
-      user_id: req.user._id,
-      subscription_id: subscription._id,
-      order_id: order._id,
-      amount_used: orderTotal,
-      days_used: daysToDeduct,
-      date: new Date()
-    }], { session });
-    
-    // Credit admin wallet
-    const adminUser = await User.findOne({ role: 'admin' }).session(session);
-    if (adminUser) {
-      await User.findByIdAndUpdate(
-        adminUser._id,
-        { $inc: { wallet: orderTotal } },
-        { session }
-      );
-      
-      await WalletTransaction.create([{
-        userId: adminUser._id,
-        type: 'credit',
-        amount: orderTotal,
-        description: `Subscription order #${order.orderNumber}`,
-        referenceType: 'order',
-        referenceId: order._id.toString(),
-        balance: (adminUser.wallet || 0) + orderTotal
-      }], { session });
-    }
-    
-    await session.commitTransaction();
-    
-    res.json({
-      success: true,
-      order: order,
-      message: `Order placed! ₹${orderTotal} deducted from subscription. ${daysToDeduct} days used.`,
-      subscription: {
-        remaining_amount: subscription.remaining_amount,
-        remaining_days: subscription.remaining_days
-      }
-    });
-    
-  } catch (e) {
-    await session.abortTransaction();
-    res.status(500).json({ success: false, message: e.message });
-  } finally {
-    session.endSession();
-  }
+// POST /api/subscriptions/place-order
+// Same checks and pricing as any other order (POST /user/orders/place), paid from the subscription.
+// The kitchen, prices, delivery fee, GST and 12 km rule never come from the client.
+exports.placeOrderFromSubscription = (req, res) => {
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  // What the customer was shown: a price that changed since is rejected instead of silently charged
+  const shown = items.map((i) => Number(i?.price ?? i?.sellingPrice) * Number(i?.quantity));
+  req.body = {
+    ...req.body,
+    items,
+    paymentMethod: 'subscription',
+    subtotal: shown.length && shown.every(Number.isFinite) ? shown.reduce((sum, n) => sum + n, 0) : undefined,
+    totalAmount: undefined,
+  };
+  return require('./order.controller').placeOrder(req, res);
 };
 
 // ============= SELLER CONTROLLERS =============

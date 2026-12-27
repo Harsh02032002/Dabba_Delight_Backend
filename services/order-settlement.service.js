@@ -29,7 +29,12 @@ async function settleDeliveredOrder(orderId) {
 
   // Seller earnings + platform commission (only money that was actually collected)
   let sellerCredited = false;
-  if (order.paymentStatus === 'paid') {
+  // Subscription credit was already split with the kitchen when the plan was bought, so only the
+  // money collected on this order is split here. The credit counts towards the food first.
+  const credit = Number(order.subscriptionAmountUsed) || 0;
+  const collected = Math.round(((Number(order.total) || 0) - credit) * 100) / 100;
+  const foodValue = Number.isFinite(Number(order.subtotal)) ? Number(order.subtotal) : order.total;
+  if (order.paymentStatus === 'paid' && collected > 0) {
     try {
       const walletController = require('../controllers/wallet.controller');
       // The platform wallet must exist before the split runs inside its transaction
@@ -38,8 +43,8 @@ async function settleDeliveredOrder(orderId) {
         orderId: order._id,
         userId: order.userId,
         sellerId: order.sellerId,
-        totalAmount: order.total,
-        sellerBaseAmount: Number.isFinite(Number(order.subtotal)) ? Number(order.subtotal) : order.total,
+        totalAmount: collected,
+        sellerBaseAmount: Math.max(0, Math.round((foodValue - credit) * 100) / 100),
         paymentMethod: order.paymentMethod,
         orderNumber: order.orderNumber,
         itemsCount: order.items?.length || 0,
