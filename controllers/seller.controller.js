@@ -534,6 +534,11 @@ exports.updateProfile = async (req, res) => {
     const updates = {};
     allowed.forEach(k => { if (req.body[k] !== undefined) updates[k] = req.body[k]; });
     const seller = await Seller.findByIdAndUpdate(req.seller._id, updates, { new: true }).lean();
+
+    // Keep linked User phone in sync so seller can always sign in with their updated phone number
+    if (updates.phone && req.user?._id) {
+      await User.findByIdAndUpdate(req.user._id, { phone: updates.phone }).catch(() => {});
+    }
     
     // Normalize images and add defaults
     seller.logo = normalizeUrl(seller.logo, DEFAULT_LOGO);

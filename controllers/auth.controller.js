@@ -7,6 +7,24 @@ const { tooManyCodeAttempts, recordWrongCode, wrongCodeMessage, TOO_MANY_ATTEMPT
 const { buildIdentifierQuery, sendDualOTP, sendCodeFailed, CODE_NOT_SENT } = require('../utils/sms.service');
 const { getJwtSecret } = require('../utils/jwt');
 const { validateRegistration } = require('../utils/registration');
+const { KNOWN_CITY_COORDS, matchKnownCity, isValidCoords } = require('../utils/sellerGeo');
+
+const buildSellerAddress = (rawAddress) => {
+  const addr = typeof rawAddress === 'string'
+    ? { street: rawAddress.trim(), fullAddress: rawAddress.trim() }
+    : { ...(rawAddress || {}) };
+  const textForCity = [addr.city, addr.fullAddress, addr.street].filter(Boolean).join(', ');
+  const cityKey = matchKnownCity(textForCity);
+  if (cityKey) {
+    if (!addr.city) {
+      addr.city = cityKey.replace(/\b\w/g, (ch) => ch.toUpperCase());
+    }
+    if (!isValidCoords(addr.location?.coordinates)) {
+      addr.location = { type: 'Point', coordinates: KNOWN_CITY_COORDS[cityKey] };
+    }
+  }
+  return addr;
+};
 
 const generateToken = (id) => jwt.sign({ id }, getJwtSecret(), { expiresIn: process.env.JWT_EXPIRES_IN || '7d' });
 
@@ -49,7 +67,7 @@ exports.register = async (req, res) => {
           phone: phone || existing.phone || '',
           email: existing.email,
           type,
-          address: typeof address === 'string' ? { street: address } : address || {},
+          address: buildSellerAddress(address),
         });
 
         const token = generateToken(existing._id);
@@ -91,7 +109,7 @@ exports.register = async (req, res) => {
           phone,
           email,
           type,
-          address: typeof address === 'string' ? { street: address } : address || {},
+          address: buildSellerAddress(address),
         });
       } catch (sellerErr) {
         // Don't leave a seller login without a seller profile behind
@@ -175,7 +193,6 @@ async function findUserByIdentifierAndRole(rawId, role, selectPassword = false) 
   if (role && matchingUsers.length > 0) {
     const matched = matchingUsers.find(u => u.role === role);
     if (!matched && role === 'seller') {
-      const Seller = require('../models/Seller');
       for (const u of matchingUsers) {
         const seller = await Seller.findOne({ userId: u._id });
         if (seller) {
@@ -192,6 +209,31 @@ async function findUserByIdentifierAndRole(rawId, role, selectPassword = false) 
     const fallback = matchingUsers.find(u => canSignInAs(u, role));
     if (fallback) return fallback;
   }
+
+  // Fallback: check Seller collection in case the phone/email was updated only on the Seller profile
+  if (!role || role === 'seller' || role === 'user') {
+    const matchingSellers = await Seller.find(query).select('userId phone').lean();
+    for (const seller of matchingSellers) {
+      if (!seller?.userId) continue;
+      let uq = User.findById(seller.userId);
+      if (selectPassword) uq = uq.select('+password');
+      const sellerUser = await uq;
+      if (!sellerUser) continue;
+      if (sellerUser.role !== 'seller' && sellerUser.role !== 'admin' && sellerUser.role !== 'delivery') {
+        sellerUser.role = 'seller';
+      }
+      if (!sellerUser.phone && seller.phone) {
+        sellerUser.phone = seller.phone;
+      }
+      if (sellerUser.isModified('role') || sellerUser.isModified('phone')) {
+        await sellerUser.save().catch(() => {});
+      }
+      if (canSignInAs(sellerUser, role)) {
+        return sellerUser;
+      }
+    }
+  }
+
   return matchingUsers.length > 0 ? matchingUsers[0] : null;
 }
 
@@ -429,9 +471,9 @@ exports.verifyEmail = async (req, res) => {
 // POST /api/auth/forgot-password
 exports.forgotPassword = async (req, res) => {
   try {
-    const { email, phone, identifier } = req.body;
+    const { email, phone, identifier, role } = req.body;
     const rawId = (identifier || email || phone || '').trim();
-    const user = await User.findOne(buildIdentifierQuery(rawId));
+    const user = await findUserByIdentifierAndRole(rawId, role, false);
     if (!user) return res.json({ success: true }); // don't leak existence
 
     const code = generateCode();
@@ -452,14 +494,14 @@ exports.forgotPassword = async (req, res) => {
 // POST /api/auth/reset-password
 exports.resetPassword = async (req, res) => {
   try {
-    const { email, phone, identifier, code, newPassword } = req.body;
+    const { email, phone, identifier, code, newPassword, role } = req.body;
     const rawId = String(identifier || email || phone || '').trim();
     const submitted = String(code || '').trim();
-    if (!rawId || !submitted) return res.status(400).json({ success: false, message: 'Email and reset code are required' });
+    if (!rawId || !submitted) return res.status(400).json({ success: false, message: 'Email or phone and reset code are required' });
     if (typeof newPassword !== 'string' || newPassword.length < 6) {
       return res.status(400).json({ success: false, message: 'New password must be at least 6 characters' });
     }
-    const user = await User.findOne(buildIdentifierQuery(rawId)).select('+password');
+    const user = await findUserByIdentifierAndRole(rawId, role, true);
     if (!user) return res.status(400).json({ success: false, message: 'Invalid reset code' });
     if (tooManyCodeAttempts(user)) return res.status(429).json({ success: false, message: TOO_MANY_ATTEMPTS });
 
@@ -547,7 +589,7 @@ exports.updateProfile = async (req, res) => {
 
     const user = await User.findByIdAndUpdate(req.user._id, updates, { new: true });
     res.json({ success: true, user: {
-      _id: user._id, name: user.name, email: user.email, role: role,
+      _id: user._id, name: user.name, email: user.email, role: user.role,
       phone: user.phone, avatar: user.avatar, banner: user.banner,
       bio: user.bio || '', address: user.address || '',
       wallet: user.wallet, referralCode: user.referralCode, isVerified: user.isVerified,

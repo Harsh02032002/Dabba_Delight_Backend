@@ -114,6 +114,19 @@ exports.updateProduct = async (req, res) => {
     const data = checked.value;
     if (req.file && (req.file.s3Url || req.file.path)) data.image = req.file.s3Url || req.file.path;
     const query = getSellerQuery(req, { _id: req.params.id });
+    if ('discountPrice' in data || 'sellingPrice' in data) {
+      const existing = await Product.findOne(query).select('sellingPrice discountPrice').lean();
+      if (!existing) return res.status(404).json({ message: 'Product not found' });
+      const effectiveSelling = data.sellingPrice !== undefined ? Number(data.sellingPrice) : Number(existing.sellingPrice);
+      const effectiveDiscount = data.discountPrice !== undefined ? data.discountPrice : existing.discountPrice;
+      if (effectiveDiscount != null && Number(effectiveDiscount) >= effectiveSelling) {
+        if ('discountPrice' in data) {
+          return res.status(400).json({ success: false, field: 'discountPrice', message: 'Discount / Offer price must be less than Selling price' });
+        }
+        // Selling price was lowered below old discountPrice: clear stale discountPrice
+        data.discountPrice = null;
+      }
+    }
     const product = await Product.findOneAndUpdate(query, data, { new: true });
     if (!product) return res.status(404).json({ message: 'Product not found' });
     res.json({ success: true, product });
