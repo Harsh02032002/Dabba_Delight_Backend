@@ -20,12 +20,13 @@ function getTransporter() {
   return transporter;
 }
 
+/** Resolves true once the mail server has accepted the message, false if email isn't set up; throws if sending fails. */
 async function sendEmail(toOrObj, subjectArg, htmlArg) {
   const to = typeof toOrObj === 'object' && toOrObj !== null ? toOrObj.to : toOrObj;
   const subject = typeof toOrObj === 'object' && toOrObj !== null ? toOrObj.subject : subjectArg;
   const html = typeof toOrObj === 'object' && toOrObj !== null ? toOrObj.html : htmlArg;
 
-  if (!to) return;
+  if (!to) return false;
 
   const mailer = getTransporter();
   if (!mailer) {
@@ -33,7 +34,7 @@ async function sendEmail(toOrObj, subjectArg, htmlArg) {
       EMAIL_USER: process.env.EMAIL_USER,
       EMAIL_PASS_SET: !!process.env.EMAIL_PASS,
     });
-    return;
+    return false;
   }
   console.log('📧 Sending email to:', to, '| Subject:', subject);
   await mailer.sendMail({
@@ -43,6 +44,7 @@ async function sendEmail(toOrObj, subjectArg, htmlArg) {
     html,
   });
   console.log('✅ Email sent to:', to);
+  return true;
 }
 
 function generateCode() {

@@ -26,8 +26,13 @@ const { MongoMemoryReplSet } = require('mongodb-memory-server');
   // Razorpay test-mode style keys: signatures are checked locally, no network calls are made in tests
   process.env.RAZORPAY_KEY_ID = 'rzp_test_e2e';
   process.env.RAZORPAY_KEY_SECRET = 'e2e-razorpay-secret';
-  process.env.EMAIL_HOST = '127.0.0.1';
-  process.env.EMAIL_PORT = '9';
+  // Emails go nowhere: accepted, except to addresses containing 'mailfail', which the server refuses
+  require('nodemailer').createTransport = () => ({
+    sendMail: async ({ to }) => {
+      if (/mailfail/i.test(to)) throw new Error('Invalid login: 535 test');
+      return { accepted: [to] };
+    },
+  });
 
   const backendDir = path.join(__dirname, '..', '..');
   process.chdir(backendDir);

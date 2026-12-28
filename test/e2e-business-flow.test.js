@@ -784,6 +784,133 @@ test('subscription purchase: price from the plan, wallet must cover it, online p
   assert.equal(gone.status, 400);
 });
 
+test('subscription orders: priced by the server, only for the plan\'s kitchen, charged once and given back on cancel', async () => {
+  const Subscription = require('../models/Subscription');
+  const SellerWallet = require('../models/SellerWallet');
+  const { WalletTransaction } = require('../models/Others');
+  const { settleDeliveredOrder } = require('../services/order-settlement.service');
+  const token = state.customer.token;
+  const userId = state.customer.userId;
+  await Subscription.deleteMany({ user_id: userId });
+  const plan = (over = {}) => Subscription.create({
+    user_id: userId, seller_id: state.seller.sellerId, total_amount: 3000, remaining_amount: 3000,
+    total_days: 30, remaining_days: 30, per_day_value: 100, status: 'active', ...over,
+  });
+  const cart = (over = {}) => ({
+    sellerId: state.seller.sellerId, items: [{ menuItemId: state.items.paratha, quantity: 1, price: 99 }], deliveryAddress: deliveryAddress(), ...over,
+  });
+  const direct = (body) => api('POST', '/subscriptions/place-order', { token, body });
+  const place = (body) => api('POST', '/user/orders/place', { token, body });
+  // The 20 s duplicate guard matches on total and pending status
+  const started = new Date();
+  const reset = () => Order.updateMany({ userId, status: 'pending', createdAt: { $gte: started } }, { $set: { status: 'cancelled' } });
+  const count = () => Order.countDocuments({ userId });
+
+  // No plan with this kitchen
+  const before = await count();
+  const none = await direct(cart());
+  assert.equal(none.status, 400);
+  assert.equal(none.body.code, 'NO_SUBSCRIPTION');
+  const other = await plan({ seller_id: new mongoose.Types.ObjectId() });
+  assert.equal((await direct(cart())).body.code, 'NO_SUBSCRIPTION', 'a plan with another kitchen cannot pay');
+  await Subscription.deleteOne({ _id: other._id });
+
+  // Tampered price, no location, too far away
+  const sub = await plan();
+  const cheap = await direct(cart({ items: [{ menuItemId: state.items.paratha, quantity: 1, price: 1 }] }));
+  assert.equal(cheap.body.code, 'PRICE_CHANGED');
+  assert.equal((await direct(cart({ deliveryAddress: deliveryAddress(null) }))).body.code, 'LOCATION_REQUIRED');
+  assert.equal((await direct(cart({ deliveryAddress: deliveryAddress(northOf(NEAR_POINT, 12.5)) }))).body.code, 'OUT_OF_RANGE');
+  assert.equal(await count(), before, 'rejected orders create nothing');
+  assert.equal((await Subscription.findById(sub._id).lean()).remaining_amount, 3000, 'and use no credit');
+
+  // The quote shows what will be used; the order charges exactly that, delivery fee and GST included
+  const quote = (await api('POST', '/user/orders/quote', { token, body: cart() })).body.quote;
+  assert.ok(quote.grandTotal > 99 + quote.deliveryFee);
+  assert.ok(quote.grandTotal > sub.per_day_value, 'worth more than one plan day, but still uses one');
+  assert.deepEqual(quote.subscription, { id: String(sub._id), balance: 3000, amountUsed: quote.grandTotal, daysUsed: 1, payable: 0 });
+  const full = await direct(cart());
+  assert.equal(full.status, 201, JSON.stringify(full.body));
+  const fullOrder = await Order.findById(full.body.order._id).lean();
+  assert.equal(fullOrder.total, quote.grandTotal);
+  assert.equal(fullOrder.subscriptionAmountUsed, quote.grandTotal);
+  assert.equal(fullOrder.payableAfterSubscription, 0);
+  assert.equal(fullOrder.paymentStatus, 'paid');
+  assert.match(fullOrder.deliveryOtp, /^\d{4}$/);
+  const used = await Subscription.findById(sub._id).lean();
+  assert.equal(used.remaining_amount, Math.round((3000 - quote.grandTotal) * 100) / 100);
+  assert.equal(used.remaining_days, 29);
+
+  // Cancelling gives back the credit, not wallet money
+  const walletBefore = (await User.findById(userId).lean()).wallet;
+  const cancelled = await api('POST', `/user/orders/${fullOrder._id}/cancel`, { token });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  const restored = await Subscription.findById(sub._id).lean();
+  assert.equal(restored.remaining_amount, 3000);
+  assert.equal(restored.remaining_days, 30);
+  assert.equal((await User.findById(userId).lean()).wallet, walletBefore);
+
+  // Cash orders leave the plan alone
+  const cod = await place(cart({ paymentMethod: 'cod' }));
+  assert.equal(cod.status, 201, JSON.stringify(cod.body));
+  assert.equal(cod.body.order.paymentStatus, 'pending');
+  assert.equal((await Subscription.findById(sub._id).lean()).remaining_amount, 3000);
+  await reset();
+
+  // A nearly empty plan never pays for the whole order
+  await Subscription.updateOne({ _id: sub._id }, { $set: { remaining_amount: 50, remaining_days: 5 } });
+  const short = await direct(cart());
+  assert.equal(short.status, 400);
+  assert.equal(short.body.code, 'SUBSCRIPTION_INSUFFICIENT');
+  const hybrid = await place(cart({ paymentMethod: 'hybrid', transactionId: '412345678901' }));
+  assert.equal(hybrid.status, 201, JSON.stringify(hybrid.body));
+  const hybridOrder = await Order.findById(hybrid.body.order._id).lean();
+  assert.equal(hybridOrder.subscriptionAmountUsed, 50);
+  assert.equal(hybridOrder.payableAfterSubscription, Math.round((quote.grandTotal - 50) * 100) / 100);
+  assert.equal(hybridOrder.paymentStatus, 'pending', 'the rest still has to be paid');
+  assert.equal((await Subscription.findById(sub._id).lean()).status, 'expired');
+
+  // Kitchen cancels an unpaid hybrid order: the used-up plan comes back, no wallet refund
+  const byKitchen = await api('PUT', `/seller/orders/${hybridOrder._id}/status`, { token: state.seller.token, body: { status: 'cancelled' } });
+  assert.equal(byKitchen.status, 200, JSON.stringify(byKitchen.body));
+  const revived = await Subscription.findById(sub._id).lean();
+  assert.equal(revived.remaining_amount, 50);
+  assert.equal(revived.status, 'active');
+  assert.equal(await WalletTransaction.countDocuments({ referenceId: String(hybridOrder._id), referenceType: 'refund' }), 0);
+
+  // Delivered on full credit: the kitchen got its share when the plan was bought, not again now
+  const earned = async () => (await SellerWallet.findOne({ seller_id: state.seller.sellerId }).lean())?.pending_payout || 0;
+  await Subscription.updateOne({ _id: sub._id }, { $set: { remaining_amount: 3000, remaining_days: 30 } });
+  const last = await direct(cart());
+  assert.equal(last.status, 201, JSON.stringify(last.body));
+  const earnedBefore = await earned();
+  await Order.updateOne({ _id: last.body.order._id }, { $set: { status: 'delivered' } });
+  assert.equal((await settleDeliveredOrder(last.body.order._id)).settled, true);
+  assert.equal(await earned(), earnedBefore);
+  await Subscription.deleteMany({ user_id: userId });
+});
+
+test('saved addresses: work without a map point, and only address fields can be edited', async () => {
+  const { Address } = require('../models/Others');
+  const token = state.customer.token;
+  const body = { label: 'home', fullAddress: 'House 12, Sector 22-A', city: 'Chandigarh', state: 'Chandigarh', pincode: '160022' };
+  const plain = await api('POST', '/user/address', { token, body });
+  assert.equal(plain.status, 201, JSON.stringify(plain.body));
+  assert.equal((await Address.findById(plain.body.address._id).lean()).location?.coordinates, undefined);
+  const pinned = await api('POST', '/user/address', { token, body: { ...body, lat: CUSTOMER_POINT[1], lng: CUSTOMER_POINT[0] } });
+  assert.deepEqual(pinned.body.address.location.coordinates, CUSTOMER_POINT);
+
+  const edited = await api('PUT', `/user/address/${plain.body.address._id}`, {
+    token, body: { city: 'Mohali', userId: state.seller.userId, lat: NEAR_POINT[1], lng: NEAR_POINT[0] },
+  });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  const saved = await Address.findById(plain.body.address._id).lean();
+  assert.equal(saved.city, 'Mohali');
+  assert.equal(String(saved.userId), String(state.customer.userId), 'an address cannot be moved to another account');
+  assert.deepEqual(saved.location.coordinates, NEAR_POINT);
+  await Address.deleteMany({ userId: state.customer.userId });
+});
+
 test('admin GST report lists this period\'s orders with their tax and a seller-wise total', async () => {
   const forbidden = await api('GET', '/admin/gst/reports?period=monthly', { token: state.customer.token });
   assert.ok([401, 403].includes(forbidden.status));
@@ -840,6 +967,37 @@ test('one-time codes: 5 wrong tries clear the code; codes come from a secure sou
   const fresh = (await User.findOne({ email: email.toLowerCase() }).lean()).resetPasswordCode;
   const ok = await api('POST', '/auth/reset-password', { body: { email, code: fresh, newPassword: PASSWORD } });
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
+});
+
+test('code emails: a failed send is reported, never shown as sent', async () => {
+  const email = 'mailfail@e2e.test';
+  const phone = '9810000077';
+
+  // Sign-up still creates the account, but says the code didn't go out
+  const reg = await api('POST', '/auth/register', { body: { name: 'Mail Fail', email, phone, password: PASSWORD } });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  assert.equal(reg.body.codeSent, false);
+  assert.match(reg.body.message, /couldn't send/i);
+
+  for (const [path, body] of [
+    ['/auth/send-login-otp', { identifier: email, password: PASSWORD }],
+    ['/auth/resend-verification', { email }],
+    ['/auth/forgot-password', { email }],
+  ]) {
+    const r = await api('POST', path, { body });
+    assert.equal(r.status, 503, path);
+    assert.equal(r.body.success, false);
+    assert.equal(r.body.code, 'CODE_NOT_SENT');
+    assert.equal(r.body.otp, undefined);
+  }
+  // A wrong password is still reported as such, and unknown emails are not revealed by a reset
+  assert.equal((await api('POST', '/auth/send-login-otp', { body: { identifier: email, password: 'nope-nope' } })).status, 401);
+  assert.equal((await api('POST', '/auth/forgot-password', { body: { email: 'nobody@e2e.test' } })).status, 200);
+
+  // When the mail server accepts it, nothing changes for the customer
+  const good = await api('POST', '/auth/send-login-otp', { body: { identifier: 'aarav@e2e.test', password: PASSWORD } });
+  assert.equal(good.status, 200, JSON.stringify(good.body));
+  assert.equal(good.body.otpRequired, true);
 });
 
 test('ratings: only your own delivered orders, whole stars, kitchen and dish once each', async () => {

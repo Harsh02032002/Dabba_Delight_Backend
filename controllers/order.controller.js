@@ -68,7 +68,16 @@ exports.quoteOrder = async (req, res) => {
       const { ok, status, ...body } = priced;
       return res.status(status).json({ success: false, ...body });
     }
-    res.json({ success: true, quote: toQuoteResponse(priced) });
+    // What this kitchen's subscription would cover, so checkout can show it before ordering
+    const sub = await subscriptionService.getActiveSubscriptionForSeller(req.user._id, priced.seller._id);
+    const credit = sub ? subscriptionService.calculateSubscriptionCredit(sub, priced.grandTotal) : null;
+    res.json({
+      success: true,
+      quote: {
+        ...toQuoteResponse(priced),
+        subscription: credit ? { id: String(sub._id), balance: credit.balance, amountUsed: credit.amountUsed, daysUsed: credit.daysUsed, payable: credit.payableRemainder } : null,
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -114,6 +123,9 @@ exports.placeOrder = async (req, res) => {
       }
     }
 
+    // Credit is used only when the customer picked it: alone, or 'hybrid' for credit + online
+    const requestedMethod = String(paymentMethod || '').toLowerCase();
+    const useSubscription = ['subscription', 'hybrid'].includes(requestedMethod);
     paymentMethod = normalizePaymentMethod(paymentMethod);
     if (!paymentMethod) {
       return res.status(400).json({ success: false, code: 'INVALID_PAYMENT_METHOD', message: 'Choose a valid payment method' });
@@ -164,37 +176,24 @@ exports.placeOrder = async (req, res) => {
     try {
       session.startTransaction();
       
-      // Check for seller-specific subscription
-      console.log('🔍 Checking subscription for user:', req.user._id, 'seller:', sellerId);
-      const subscription = await subscriptionService.getActiveSubscriptionForSeller(req.user._id, sellerId, session);
-      console.log('📋 Subscription found:', subscription ? 'YES' : 'NO', subscription ? { remaining: subscription.remaining_amount, days: subscription.remaining_days } : null);
-      
-      let subCredit = { creditApplied: 0, payableRemainder: grandTotal, subscription: null };
-      
-      if (subscription) {
-        // User has subscription for this seller
-        console.log('✅ User has active subscription');
-        if (subscription.remaining_amount >= grandTotal) {
-          // Full amount can be covered by subscription
-          console.log('💰 Full coverage - order total:', grandTotal, 'subscription remaining:', subscription.remaining_amount);
-          subCredit = await subscriptionService.applySubscriptionToOrderWithSub(subscription, grandTotal, { sellerId }, session);
-          console.log('✅ Subscription credit applied:', subCredit);
-        } else if (subscription.remaining_amount > 0) {
-          // Partial coverage - subscription has some amount but not enough
-          console.log('💰 Partial coverage - subscription remaining:', subscription.remaining_amount, 'order total:', grandTotal);
-          subCredit = await subscriptionService.applySubscriptionToOrderWithSub(subscription, grandTotal, { sellerId }, session);
-          console.log('✅ Subscription credit applied:', subCredit);
-        } else {
-          // No remaining amount in subscription
-          console.log('❌ No remaining balance in subscription');
+      let subCredit = { amountUsed: 0, daysUsed: 0, payableRemainder: grandTotal, subscriptionId: null };
+      if (useSubscription) {
+        const subscription = await subscriptionService.getActiveSubscriptionForSeller(req.user._id, sellerId, session);
+        // Hybrid without a plan here is simply an online order for the full amount
+        if (!subscription && requestedMethod === 'subscription') {
+          await session.abortTransaction();
+          return res.status(400).json({ success: false, code: 'NO_SUBSCRIPTION', message: `You don't have an active subscription with ${seller.businessName}. Please choose another payment method.` });
+        }
+        const credit = subscriptionService.calculateSubscriptionCredit(subscription, grandTotal);
+        if (requestedMethod === 'subscription' && credit.payableRemainder > 0) {
           await session.abortTransaction();
           return res.status(400).json({
             success: false,
-            message: `Your subscription for ${seller.businessName} has no remaining balance. Please renew your subscription.`,
+            code: 'SUBSCRIPTION_INSUFFICIENT',
+            message: `Your subscription balance is ₹${credit.balance} but this order is ₹${credit.payableRemainder + credit.amountUsed}. Please choose another payment method.`,
           });
         }
-      } else {
-        console.log('ℹ️ No active subscription found for this seller');
+        if (subscription) subCredit = await subscriptionService.applySubscriptionToOrderWithSub(subscription, grandTotal, session);
       }
 
       const payableAfterSub = subCredit.payableRemainder;
@@ -287,35 +286,14 @@ exports.placeOrder = async (req, res) => {
         {
           userId: req.user._id,
           orderId: order._id,
+          subscriptionId: subCredit.subscriptionId,
           amountUsed: subCredit.amountUsed,
           daysUsed: subCredit.daysUsed,
         },
         session,
       );
 
-      // Credit subscription amount used to admin wallet
-      if (subCredit.amountUsed > 0) {
-        const adminUser = await User.findOne({ role: 'admin' }).session(session);
-        if (adminUser) {
-          await User.findByIdAndUpdate(
-            adminUser._id, 
-            { $inc: { wallet: subCredit.amountUsed } },
-            { session }
-          );
-
-          await WalletTransaction.create([{
-            userId: adminUser._id,
-            type: 'credit',
-            amount: subCredit.amountUsed,
-            description: `Subscription amount from order #${order.orderNumber}`,
-            referenceType: 'order',
-            referenceId: order._id.toString(),
-            balance: (adminUser.wallet || 0) + subCredit.amountUsed,
-          }], { session });
-
-          console.log(`💰 Subscription amount ₹${subCredit.amountUsed} credited to admin wallet`);
-        }
-      }
+      // The plan's price was booked when it was bought, so using the credit moves no new money
 
       await session.commitTransaction();
     } catch (innerErr) {
@@ -687,10 +665,13 @@ exports.updateOrderStatus = async (req, res) => {
 
     // ─── Seller cancels → refund to wallet + release rider ──────
     if (status === 'cancelled') {
-      if (order.paymentStatus === 'paid' && order.paymentMethod !== 'cod') {
-        const user = await User.findByIdAndUpdate(order.userId, { $inc: { wallet: order.total } }, { new: true });
+      // Money goes back to the wallet, subscription credit back to the subscription
+      const refundAmount = order.subscriptionAmountUsed > 0 ? Number(order.payableAfterSubscription) || 0 : order.total;
+      await subscriptionService.refundSubscriptionUsage(order._id).catch((e) => console.error('Subscription refund error:', e.message));
+      if (order.paymentStatus === 'paid' && !['cod', 'subscription'].includes(order.paymentMethod) && refundAmount > 0) {
+        const user = await User.findByIdAndUpdate(order.userId, { $inc: { wallet: refundAmount } }, { new: true });
         await WalletTransaction.create({
-          userId: order.userId, type: 'credit', amount: order.total,
+          userId: order.userId, type: 'credit', amount: refundAmount,
           description: `Refund for cancelled order #${order.orderNumber}`,
           referenceId: order._id.toString(), referenceType: 'refund', balance: user.wallet,
         });
@@ -698,7 +679,7 @@ exports.updateOrderStatus = async (req, res) => {
         await order.save();
         await Notification.create({
           userId: order.userId, type: 'wallet',
-          title: 'Refund Credited', message: `₹${order.total} refunded to your wallet for order #${order.orderNumber}`,
+          title: 'Refund Credited', message: `₹${refundAmount} refunded to your wallet for order #${order.orderNumber}`,
         });
       }
       const rider = await releaseAssignedRider(order, io);

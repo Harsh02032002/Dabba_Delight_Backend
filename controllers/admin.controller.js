@@ -367,20 +367,23 @@ exports.refundOrder = async (req, res) => {
     await order.save();
 
     // ─── Credit refund to user wallet ──────
-    const user = await User.findByIdAndUpdate(order.userId, { $inc: { wallet: order.total } }, { new: true });
+    // Subscription credit goes back to the subscription, the rest to the wallet
+    const refundAmount = order.subscriptionAmountUsed > 0 ? Number(order.payableAfterSubscription) || 0 : order.total;
+    await require('../services/subscription.service').refundSubscriptionUsage(order._id);
+    const user = refundAmount > 0 ? await User.findByIdAndUpdate(order.userId, { $inc: { wallet: refundAmount } }, { new: true }) : null;
     if (user) {
       await WalletTransaction.create({
-        userId: order.userId, type: 'credit', amount: order.total,
+        userId: order.userId, type: 'credit', amount: refundAmount,
         description: `Admin refund for order #${order.orderNumber}`,
         referenceId: order._id.toString(), referenceType: 'refund', balance: user.wallet,
       });
       await Notification.create({
         userId: order.userId, type: 'wallet',
-        title: 'Refund Credited', message: `₹${order.total} refunded to your wallet for order #${order.orderNumber}`,
+        title: 'Refund Credited', message: `₹${refundAmount} refunded to your wallet for order #${order.orderNumber}`,
       });
     }
 
-    await logAction(req, 'order_refunded', 'Order', order._id, { amount: order.total });
+    await logAction(req, 'order_refunded', 'Order', order._id, { amount: refundAmount, subscriptionCredit: order.subscriptionAmountUsed || 0 });
     res.json({ success: true, order });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }
 };

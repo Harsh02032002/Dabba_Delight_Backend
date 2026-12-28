@@ -4,7 +4,7 @@ const Seller = require('../models/Seller');
 const { Referral, ReferralConfig } = require('../models/Others');
 const { sendEmail, generateCode } = require('../utils/email.service');
 const { tooManyCodeAttempts, recordWrongCode, wrongCodeMessage, TOO_MANY_ATTEMPTS, isReviewerOtp } = require('../utils/codeAttempts');
-const { buildIdentifierQuery, sendDualOTP } = require('../utils/sms.service');
+const { buildIdentifierQuery, sendDualOTP, sendCodeFailed, CODE_NOT_SENT } = require('../utils/sms.service');
 const { getJwtSecret } = require('../utils/jwt');
 const { validateRegistration } = require('../utils/registration');
 const { KNOWN_CITY_COORDS, matchKnownCity, isValidCoords } = require('../utils/sellerGeo');
@@ -149,12 +149,15 @@ exports.register = async (req, res) => {
     }
 
     // Send verification OTP to BOTH Email and Phone SMS
-    sendDualOTP({ user, otp: code, purpose: 'Account Verification' }).catch(() => {});
+    // The account exists either way: tell the client so it can offer to resend
+    const { sent: codeSent } = await sendDualOTP({ user, otp: code, purpose: 'Account Verification' });
 
     const token = generateToken(user._id);
     res.status(201).json({
       success: true,
       requiresVerification: true,
+      codeSent,
+      ...(codeSent ? {} : { message: CODE_NOT_SENT }),
       token,
       user: { _id: user._id, name: user.name, email: user.email, role: user.role, phone: user.phone, isVerified: user.isVerified },
       ...(newSeller ? { seller: { _id: newSeller._id, kycStatus: newSeller.kycStatus, isActive: newSeller.isActive } } : {}),
@@ -271,13 +274,14 @@ exports.sendLoginOtp = async (req, res) => {
     user.loginOtpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
     await user.save();
 
-    const { maskedEmail, maskedPhone } = await sendDualOTP({
+    const { sent, maskedEmail, maskedPhone } = await sendDualOTP({
       user,
       otp,
       purpose: 'Login Verification',
     });
 
     console.log(`🔐 [Login OTP Generated] User: ${user.email} (${user.phone || 'no-phone'}) | OTP: ${otp}`);
+    if (!sent) return sendCodeFailed(res);
 
     res.json({
       success: true,
@@ -478,7 +482,8 @@ exports.forgotPassword = async (req, res) => {
     user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000);
     await user.save();
 
-    sendDualOTP({ user, otp: code, purpose: 'Password Reset' }).catch(() => {});
+    const { sent } = await sendDualOTP({ user, otp: code, purpose: 'Password Reset' });
+    if (!sent) return sendCodeFailed(res);
 
     res.json({ success: true });
   } catch (err) {
@@ -662,17 +667,18 @@ exports.resendVerificationCode = async (req, res) => {
     await user.save();
 
     // Send verification OTP to BOTH Email and Phone SMS
-    const { maskedEmail, maskedPhone } = await sendDualOTP({
+    const { sent, maskedEmail, maskedPhone } = await sendDualOTP({
       user,
       otp: verificationCode,
       purpose: 'Verification',
     });
+    if (!sent) return sendCodeFailed(res);
 
     res.json({ 
       success: true, 
       maskedEmail,
       maskedPhone,
-      message: 'Verification OTP sent to your Email and Phone number.' 
+      message: 'Verification code sent to your email.' 
     });
     
   } catch (err) {

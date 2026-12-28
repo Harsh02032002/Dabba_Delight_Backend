@@ -34,7 +34,8 @@ async function getActiveSubscription(userId, session = null) {
 }
 
 async function getActiveSubscriptionForSeller(userId, sellerId, session = null) {
-  let q = Subscription.findOne(getActiveSubscriptionForSellerQuery(userId, sellerId));
+  // With several plans at the same kitchen, the fullest one covers the most
+  let q = Subscription.findOne(getActiveSubscriptionForSellerQuery(userId, sellerId)).sort({ remaining_amount: -1 });
   if (session) q = q.session(session);
   return q;
 }
@@ -226,8 +227,7 @@ async function applySubscriptionToOrder(userId, orderGrandTotal, orderContext = 
   const amountUsed = Math.min(orderGrandTotal, maxUsable);
   const perDay =
     Number(sub.per_day_value) || (sub.total_days > 0 ? sub.total_amount / sub.total_days : 0);
-  let daysUsed = perDay > 0 ? Math.ceil(amountUsed / perDay) : 0;
-  daysUsed = Math.min(daysUsed, sub.remaining_days);
+  const daysUsed = amountUsed > 0 ? 1 : 0;
 
   let remainingAmount = sub.remaining_amount - amountUsed;
   let remainingDays = sub.remaining_days - daysUsed;
@@ -271,54 +271,41 @@ async function applySubscriptionToOrder(userId, orderGrandTotal, orderContext = 
   };
 }
 
-async function applySubscriptionToOrderWithSub(sub, orderTotal, options = {}, session = null) {
-  if (!sub || !sub._id) {
-    return {
-      applicable: false,
-      reason: 'No active subscription',
-      creditApplied: 0,
-      payableRemainder: orderTotal,
-    };
-  }
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
-  const remainingAmount = Math.max(0, sub.remaining_amount - orderTotal);
-  const remainingDays = Math.max(0, sub.remaining_days - 1);
-  const perDay = sub.per_day_value || (sub.total_amount / sub.total_days);
-
-  // Update the subscription object
-  sub.remaining_amount = remainingAmount;
-  sub.remaining_days = remainingDays;
-  if (remainingAmount <= 0 || remainingDays <= 0) {
-    sub.status = 'expired';
-  }
-
-  // Save with session
-  const saveOpts = session ? { session } : {};
-  await sub.save(saveOpts);
-  console.log('💾 Subscription saved via applySubscriptionToOrderWithSub:', { remainingAmount, remainingDays });
-
-  return {
-    creditApplied: orderTotal,
-    payableRemainder: 0,
-    subscription: sub,
-    subscriptionId: sub._id,
-    applicable: true,
-    reason: null,
-    remainingAfter: remainingAmount,
-    daysRemainingAfter: remainingDays,
-    perDayValue: perDay
-  };
+/**
+ * What a subscription can pay towards an order total. Changes nothing; used for the checkout
+ * quote and for the real deduction, so customers are charged what they were shown.
+ */
+function calculateSubscriptionCredit(sub, orderTotal) {
+  const total = round2(orderTotal);
+  const balance = sub && sub.remaining_days > 0 ? round2(sub.remaining_amount) : 0;
+  const amountUsed = Math.min(balance, total);
+  // One day per order whatever its value, so the days don't run out while money is left
+  const daysUsed = amountUsed > 0 ? 1 : 0;
+  return { balance, amountUsed, daysUsed, payableRemainder: round2(total - amountUsed) };
 }
 
-async function recordUsage({ userId, orderId, amountUsed, daysUsed, paymentType = 'hybrid', onlinePaidAmount = 0 }, session = null) {
+/** Deduct the credit from the subscription. Call inside the transaction that creates the order. */
+async function applySubscriptionToOrderWithSub(sub, orderTotal, session = null) {
+  const credit = calculateSubscriptionCredit(sub, orderTotal);
+  if (credit.amountUsed <= 0) return { ...credit, subscriptionId: null };
+
+  sub.remaining_amount = round2(sub.remaining_amount - credit.amountUsed);
+  sub.remaining_days -= credit.daysUsed;
+  if (sub.remaining_amount <= 0 || sub.remaining_days <= 0) sub.status = 'expired';
+  await sub.save(session ? { session } : {});
+  return { ...credit, subscriptionId: sub._id };
+}
+
+async function recordUsage({ userId, orderId, subscriptionId, amountUsed, daysUsed }, session = null) {
   if (!amountUsed && !daysUsed) return null;
   const doc = {
     user_id: userId,
     order_id: orderId,
+    subscription_id: subscriptionId,
     amount_used: amountUsed,
     days_used: daysUsed,
-    payment_type: paymentType, // 'full', 'hybrid', 'none'
-    online_paid_amount: onlinePaidAmount,
     date: new Date(),
   };
   if (session) {
@@ -453,32 +440,27 @@ module.exports = {
   validateSubscriptionApplicability,
   applySubscriptionToOrder,
   applySubscriptionToOrderWithSub,
+  calculateSubscriptionCredit,
   recordUsage,
   createSubscriptionPurchase,
   adjustSubscription,
   forceExpireSubscription,
+  /** Give a cancelled order's credit back to the plan it came from. Safe to call twice. */
   refundSubscriptionUsage: async function (orderId, session = null) {
-    const usage = await SubscriptionUsage.findOne({ order_id: orderId });
+    const usage = await SubscriptionUsage.findOneAndDelete({ order_id: orderId }, { session });
     if (!usage) return null;
 
-    // Find the most likely subscription (user's last active one or the one that fits)
-    // Ideally we'd store subscriptionId in SubscriptionUsage. Let's see if it's there.
-    // Wait, let's check SubscriptionUsage model.
-    const sub = await Subscription.findOne({ 
-      user_id: usage.user_id,
-      // We don't have sub_id in Usage, so we find the first active or recently used one.
-      // Better: find the subscription that has room or matches the seller.
-      status: 'active'
-    });
-
+    // Usage recorded before subscription_id existed: the best guess is an active plan of the customer
+    const sub = usage.subscription_id
+      ? await Subscription.findById(usage.subscription_id).session(session)
+      : await Subscription.findOne({ user_id: usage.user_id, subscription_for: CUSTOMER_SUBSCRIPTION, status: 'active' }).session(session);
     if (sub) {
-      sub.remaining_amount += usage.amount_used;
+      sub.remaining_amount = round2(sub.remaining_amount + usage.amount_used);
       sub.remaining_days += usage.days_used;
-      if (sub.status === 'expired') sub.status = 'active';
+      // The order may have used the plan up
+      if (sub.remaining_amount > 0 && sub.remaining_days > 0) sub.status = 'active';
       await sub.save({ session });
     }
-
-    await SubscriptionUsage.deleteOne({ _id: usage._id }, { session });
     return { refundedAmount: usage.amount_used, refundedDays: usage.days_used };
   }
 };
