@@ -969,6 +969,37 @@ test('one-time codes: 5 wrong tries clear the code; codes come from a secure sou
   assert.equal(ok.status, 200, JSON.stringify(ok.body));
 });
 
+test('code emails: a failed send is reported, never shown as sent', async () => {
+  const email = 'mailfail@e2e.test';
+  const phone = '9810000077';
+
+  // Sign-up still creates the account, but says the code didn't go out
+  const reg = await api('POST', '/auth/register', { body: { name: 'Mail Fail', email, phone, password: PASSWORD } });
+  assert.equal(reg.status, 201, JSON.stringify(reg.body));
+  assert.equal(reg.body.codeSent, false);
+  assert.match(reg.body.message, /couldn't send/i);
+
+  for (const [path, body] of [
+    ['/auth/send-login-otp', { identifier: email, password: PASSWORD }],
+    ['/auth/resend-verification', { email }],
+    ['/auth/forgot-password', { email }],
+  ]) {
+    const r = await api('POST', path, { body });
+    assert.equal(r.status, 503, path);
+    assert.equal(r.body.success, false);
+    assert.equal(r.body.code, 'CODE_NOT_SENT');
+    assert.equal(r.body.otp, undefined);
+  }
+  // A wrong password is still reported as such, and unknown emails are not revealed by a reset
+  assert.equal((await api('POST', '/auth/send-login-otp', { body: { identifier: email, password: 'nope-nope' } })).status, 401);
+  assert.equal((await api('POST', '/auth/forgot-password', { body: { email: 'nobody@e2e.test' } })).status, 200);
+
+  // When the mail server accepts it, nothing changes for the customer
+  const good = await api('POST', '/auth/send-login-otp', { body: { identifier: 'aarav@e2e.test', password: PASSWORD } });
+  assert.equal(good.status, 200, JSON.stringify(good.body));
+  assert.equal(good.body.otpRequired, true);
+});
+
 test('ratings: only your own delivered orders, whole stars, kitchen and dish once each', async () => {
   const token = state.customer.token;
   const other = await registerVerifyLogin({ name: 'Rating Stranger', email: 'rating-stranger@e2e.test', phone: '9810000066' });
