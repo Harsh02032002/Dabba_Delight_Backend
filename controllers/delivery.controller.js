@@ -166,7 +166,7 @@ async function creditRiderDeliveryFee(partner, order) {
 
 const { generateCode } = require('../utils/email.service');
 const { tooManyCodeAttempts, recordWrongCode, wrongCodeMessage, TOO_MANY_ATTEMPTS, isReviewerOtp } = require('../utils/codeAttempts');
-const { buildIdentifierQuery, sendDualOTP } = require('../utils/sms.service');
+const { buildIdentifierQuery, sendDualOTP, sendCodeFailed } = require('../utils/sms.service');
 
 async function resolvePartnerAccount(rawInput) {
   const idQuery = buildIdentifierQuery(rawInput);
@@ -273,7 +273,7 @@ exports.sendPartnerLoginOtp = async (req, res) => {
     user.loginOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
     await user.save();
 
-    const { maskedEmail, maskedPhone } = await sendDualOTP({
+    const { sent, maskedEmail, maskedPhone } = await sendDualOTP({
       user: {
         name: user.name || partner.name,
         email: user.email || partner.email,
@@ -284,6 +284,7 @@ exports.sendPartnerLoginOtp = async (req, res) => {
     });
 
     console.log(`🛵 [Rider Login OTP] Partner: ${user.email} (${user.phone || partner.phone}) | OTP: ${otp}`);
+    if (!sent) return sendCodeFailed(res);
 
     res.json({
       success: true,
@@ -1287,8 +1288,7 @@ exports.sendDeliveryOTP = async (req, res) => {
           '</p>' +
           '</div>';
 
-        await sendEmail(customerEmail, 'Your Delivery OTP: ' + order.deliveryOtp + ' for Order #' + order.orderNumber, html);
-        emailSent = true;
+        emailSent = await sendEmail(customerEmail, 'Your Delivery OTP: ' + order.deliveryOtp + ' for Order #' + order.orderNumber, html);
       } catch (mailErr) {
         console.warn('Failed to send delivery OTP email:', mailErr.message);
       }
@@ -1316,7 +1316,7 @@ exports.sendDeliveryOTP = async (req, res) => {
 
     res.json({
       success: true,
-      message: customerEmail ? 'OTP sent to customer email (' + maskedEmail + ')' : 'OTP generated for customer',
+      message: emailSent ? 'OTP sent to customer email (' + maskedEmail + ')' : 'Ask the customer for the OTP shown in their app',
       maskedEmail,
       emailSent,
     });
