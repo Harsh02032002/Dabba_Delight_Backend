@@ -1,5 +1,10 @@
 const https = require('https');
 const { sendEmail } = require('./email.service');
+const { isReviewerOtp } = require('./codeAttempts');
+
+// The apps give up on a request after 25-30 s, so answer before that
+const SEND_TIMEOUT_MS = 15000;
+const CODE_NOT_SENT = "We couldn't send your code. Please try again soon.";
 
 /**
  * Normalize an Indian phone number to its 10-digit core and +91 format.
@@ -85,10 +90,13 @@ async function sendSmsOTP(phone, otp) {
 
 /**
  * Send 6-digit OTP to user's Email (SMS/Voice calls disabled per user request).
+ * Never throws: `sent` says whether the mail server accepted it. Answer sendCodeFailed(res) when it is false.
  */
 async function sendDualOTP({ user, otp, purpose = 'Login Verification' }) {
+  let sent = false;
   if (user?.email) {
-    sendEmail({
+    let timer;
+    const sending = sendEmail({
       to: user.email,
       subject: `${otp} is your Dabba Nation ${purpose} OTP`,
       html: `
@@ -111,20 +119,36 @@ async function sendDualOTP({ user, otp, purpose = 'Login Verification' }) {
           </div>
         </div>
       `,
-    }).catch((err) => {
-      console.error('❌ [Email OTP Error]:', err.message);
     });
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Timed out')), SEND_TIMEOUT_MS);
+    });
+    try {
+      sent = await Promise.race([sending, timeout]);
+    } catch (err) {
+      console.error('❌ [Email OTP Error]:', err.message);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  console.log(`📧 [Email OTP Dispatched] User: ${user?.email} | OTP: ${otp}`);
+  // App store reviewers sign in with a fixed code and don't need the email
+  if (!sent && isReviewerOtp(process.env.REVIEWER_OTP, user)) sent = true;
+
+  console.log(`📧 [Email OTP ${sent ? 'Dispatched' : 'NOT SENT'}] User: ${user?.email} | OTP: ${otp}`);
 
   return {
+    sent,
     maskedEmail: maskEmail(user?.email),
     maskedPhone: '',
   };
 }
 
+const sendCodeFailed = (res) => res.status(503).json({ success: false, code: 'CODE_NOT_SENT', message: CODE_NOT_SENT });
+
 module.exports = {
+  CODE_NOT_SENT,
+  sendCodeFailed,
   normalizePhone,
   buildIdentifierQuery,
   maskEmail,
