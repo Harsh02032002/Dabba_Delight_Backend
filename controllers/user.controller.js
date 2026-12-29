@@ -6,7 +6,7 @@ const Seller = require('../models/Seller');
 const Product = require('../models/Product');
 const Order = require('../models/Order');
 const RatingService = require('../services/rating.service');
-const { findNearbySellers, SERVICE_RADIUS_KM, haversineKm, isValidCoords, getEffectiveSellerCoords, ELIGIBLE_SELLER_FILTER, isSellerEligible } = require('../utils/sellerGeo');
+const { findNearbySellers, SERVICE_RADIUS_KM, haversineKm, isValidCoords, getEffectiveSellerCoords, ELIGIBLE_SELLER_FILTER, isSellerEligible, buildTypeQuery, sellerMatchesType } = require('../utils/sellerGeo');
 
 // ─── Notifications ──────────────────────────────
 exports.getNotifications = async (req, res) => {
@@ -156,12 +156,8 @@ exports.getSellers = async (req, res) => {
     }
 
     const filter = { ...ELIGIBLE_SELLER_FILTER };
-    if (type && type !== 'all') {
-      const typeVal = type;
-      filter.type = (typeVal === 'home_chef' || typeVal === 'home-chef')
-        ? { $in: ['home_chef', 'home-chef'] }
-        : typeVal;
-    }
+    const typeQuery = buildTypeQuery(type);
+    if (typeQuery) filter.type = typeQuery;
     if (search) filter.businessName = { $regex: search, $options: 'i' };
     
     const sellers = await Seller.find(filter)
@@ -221,11 +217,8 @@ exports.getMenuItems = async (req, res) => {
 
     let targetSellerIds = null;
 
-    if (type && type !== 'all') {
-      const typeVal = type;
-      const typeQuery = (typeVal === 'home_chef' || typeVal === 'home-chef') 
-        ? { $in: ['home_chef', 'home-chef'] } 
-        : typeVal;
+    const typeQuery = buildTypeQuery(type);
+    if (typeQuery) {
       const matchingSellers = await Seller.find({ ...ELIGIBLE_SELLER_FILTER, type: typeQuery }).select('_id').lean();
       targetSellerIds = matchingSellers.map(s => s._id.toString());
     }
@@ -289,17 +282,7 @@ exports.getMenuItems = async (req, res) => {
     products = products.filter(p => p.sellerId != null && isSellerEligible(p.sellerId));
 
     // Strict type check
-    if (type && type !== 'all') {
-      const typeVal = type;
-      products = products.filter(p => {
-        const sType = typeof p.sellerId === 'object' ? p.sellerId.type : null;
-        if (!sType) return false;
-        if (typeVal === 'home_chef' || typeVal === 'home-chef') {
-          return sType === 'home_chef' || sType === 'home-chef';
-        }
-        return sType === typeVal;
-      });
-    }
+    if (typeQuery) products = products.filter(p => sellerMatchesType(p.sellerId?.type, type));
 
     res.json({ success: true, products, total: products.length });
   } catch (err) { res.status(500).json({ success: false, message: err.message }); }

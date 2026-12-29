@@ -97,7 +97,7 @@ const prepareOrderData = async (order, invoiceNumber) => {
     },
     seller: {
       name: order.sellerId?.businessName || 'Restaurant',
-      type: order.sellerId?.type === 'home_chef' ? 'Home Chef' : 'Restaurant',
+      type: { home_chef: 'Home Chef', cloud_kitchen: 'Cloud Kitchen', catering: 'Catering' }[order.sellerId?.type] || 'Restaurant',
       gst: gstVal,
       fssai: fssaiVal,
       address: order.sellerId?.address?.fullAddress || `${order.sellerId?.address?.street || ''}, ${order.sellerId?.address?.city || ''}`.trim() || 'N/A',

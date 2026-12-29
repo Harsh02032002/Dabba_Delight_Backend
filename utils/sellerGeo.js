@@ -148,11 +148,22 @@ const locationNameParts = (name) =>
     .map((s) => s.trim().toLowerCase())
     .filter((s) => s.length >= 3);
 
+/**
+ * Mongo condition for a customer's kitchen type choice, or null for "all".
+ * Customers only choose between home chefs and restaurants, so cloud kitchens are listed with restaurants.
+ */
 const buildTypeQuery = (type) => {
   if (!type || type === 'all') return null;
   if (type === 'home_chef' || type === 'home-chef') return { $in: ['home_chef', 'home-chef'] };
   if (type === 'restaurant') return { $in: ['restaurant', 'cloud_kitchen'] };
   return type;
+};
+
+/** Same rule as buildTypeQuery, for a seller that is already loaded */
+const sellerMatchesType = (sellerType, type) => {
+  const query = buildTypeQuery(type);
+  if (!query) return true;
+  return query.$in ? query.$in.includes(sellerType) : sellerType === query;
 };
 
 /**
@@ -220,5 +231,7 @@ module.exports = {
   getSellerCityKey,
   getEffectiveSellerCoords,
   locationNameParts,
+  buildTypeQuery,
+  sellerMatchesType,
   findNearbySellers,
 };
