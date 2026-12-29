@@ -502,6 +502,26 @@ test('steps 5-6: website and app return the same eligible sellers and menus (21 
   assert.equal(detail.body.seller.type, 'home_chef');
 });
 
+test('cloud kitchens are listed with restaurants, with their dishes, never with home chefs', async () => {
+  const id = state.seller.sellerId;
+  const at = { lat: CUSTOMER_POINT[1], lng: CUSTOMER_POINT[0] };
+  const has = (rows, key) => (rows || []).some(r => String(r[key]?._id || r[key]) === id);
+  await Seller.updateOne({ _id: id }, { type: 'cloud_kitchen' });
+  try {
+    for (const [type, listed] of [['restaurant', true], ['cloud_kitchen', true], ['all', true], ['home_chef', false]]) {
+      const get = async (url, q) => (await api('GET', `${url}?${query(q)}`)).body;
+      assert.equal(has((await get('/user/sellers/nearby', { ...at, type })).sellers, '_id'), listed, `nearby ${type}`);
+      assert.equal(has((await get('/user/sellers', { type })).sellers, '_id'), listed, `sellers ${type}`);
+      assert.equal(has((await get('/user/menu', { ...at, type })).products, 'sellerId'), listed, `menu ${type}`);
+      assert.equal(has((await get('/user/menu', { ...at, type, sellerIds: id })).products, 'sellerId'), listed, `menu by kitchen ${type}`);
+      assert.equal(has((await get('/products', { type, limit: 100 })).products, 'sellerId'), listed, `products ${type}`);
+      assert.equal(has((await get('/search', { q: 'Rajma', type })).products, 'sellerId'), listed, `search ${type}`);
+    }
+  } finally {
+    await Seller.updateOne({ _id: id }, { type: 'home_chef' });
+  }
+});
+
 test('steps 5-6: missing or invalid customer coordinates never leak distant sellers', async () => {
   for (const q of ['', 'lat=0&lng=0', 'lat=abc&lng=xyz']) {
     const r = await api('GET', `/user/sellers/nearby?${q}`);
