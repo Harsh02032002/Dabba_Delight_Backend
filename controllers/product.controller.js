@@ -2,7 +2,7 @@ const Product = require('../models/Product');
 const Seller = require('../models/Seller');
 const { deleteFromS3 } = require('../middleware/s3-upload.middleware');
 const { sanitizeProductInput, validateProductInput } = require('../utils/productRules');
-const { ELIGIBLE_SELLER_FILTER } = require('../utils/sellerGeo');
+const { ELIGIBLE_SELLER_FILTER, buildTypeQuery } = require('../utils/sellerGeo');
 
 // GET /api/products
 exports.getProducts = async (req, res) => {
@@ -34,9 +34,8 @@ exports.getProducts = async (req, res) => {
         filter.sellerId = { $in: nearbyIds };
       }
     }
-    if (req.query.type) {
-      const typeVal = req.query.type;
-      const typeQuery = (typeVal === 'home_chef' || typeVal === 'home-chef') ? { $in: ['home_chef', 'home-chef'] } : typeVal;
+    const typeQuery = buildTypeQuery(req.query.type);
+    if (typeQuery) {
       const matchingSellers = await Seller.find({ type: typeQuery }).select('_id');
       const sellerIdList = matchingSellers.map(s => s._id);
       if (filter.sellerId && filter.sellerId.$in) {
