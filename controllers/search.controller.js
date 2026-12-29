@@ -1,6 +1,6 @@
 const Product = require('../models/Product');
 const Seller = require('../models/Seller');
-const { findNearbySellers, SERVICE_RADIUS_KM } = require('../utils/sellerGeo');
+const { findNearbySellers, SERVICE_RADIUS_KM, buildTypeQuery } = require('../utils/sellerGeo');
 
 // GET /api/search?q=biryani&type=home_chef&category=biryani&isVeg=true&lat=&lng=
 exports.search = async (req, res) => {
@@ -36,7 +36,7 @@ exports.search = async (req, res) => {
       const sellerIds = nearbySellers.map(s => s._id);
       productFilter.sellerId = { $in: sellerIds };
     } else if (type && type !== 'all') {
-      const matchingSellers = await Seller.find({ isActive: true, type }).select('_id').lean();
+      const matchingSellers = await Seller.find({ isActive: true, type: buildTypeQuery(type) }).select('_id').lean();
       productFilter.sellerId = { $in: matchingSellers.map(s => s._id) };
     } else {
       productFilter.sellerId = { $ne: null, $exists: true };
